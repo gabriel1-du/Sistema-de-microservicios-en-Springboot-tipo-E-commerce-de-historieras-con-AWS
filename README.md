@@ -36,7 +36,7 @@ La estructura general del repositorio es la siguiente:
 
 ## Arquitectura de los microservicios 
 
-![arq](<Diagramas/Arq Apis/diagramadeapis.jpg>)
+![arq](<diagrama_microservicios.jpg>)
 ---
 
 ## ApiGateway
@@ -117,6 +117,78 @@ El Gateway implementa seguridad centralizada a través de **JWT (JSON Web Tokens
 
 ---
 
+### Integración con AWS Lambda (consulta de conexiones)
+
+El gateway expone un estado de conexiones consultable bajo demanda que es consumido por una **AWS Lambda** independiente ubicada en `lambda-gateway-client/`. La Lambda **no usa Spring**, no accede a la base de datos y no posee el código del microservicio: solo realiza una petición HTTP al API Gateway desplegado en EC2 y reenvía la respuesta tal cual.
+
+> El submódulo del gateway se encuentra en `microservicios/ApiGateway/ApiGateWay` y apunta a:
+> `https://github.com/gabriel1-du/api_gateway-Historietas-E-Commerce-.git` (rama `master`).
+
+#### Flujo de interacción
+
+```text
+AWS Lambda (GatewayLambdaHandler)
+   │  GET http://<IP_EC2>:8888/api/start-up/conexiones
+   ▼
+API Gateway (Spring Boot :8888)
+   │  ConnectionStatusController → ConnectionStatusService
+   │  RestClient con timeout de 3 s hacia Usuarios / Inventario / Compras / Transporte
+   ▼
+JSON: puerto del gateway + fecha de verificación + estado de cada microservicio
+```
+
+#### Endpoints que invoca la Lambda
+
+| Acción | Método | Ruta del API Gateway | Descripción |
+|---|---|---|---|
+| `conexiones` (por defecto) | GET | `/api/start-up/conexiones` | Verifica **ahora** los cuatro microservicios y guarda el resultado en memoria. |
+| `ultimo` | GET | `/api/start-up/conexiones/ultimo` | Devuelve la última verificación guardada sin volver a conectarse. |
+| `check-resume` | GET | `/api/start-up/check-resume` | Resumen en `text/plain` con el dibujo del payaso, el puerto y los estados. |
+
+Alias admitidos: `estado` → `conexiones`, `last` → `ultimo`, `resumen` → `check-resume`.
+
+- `ConnectionStatusService` considera “conectado” cualquier respuesta HTTP recibida, incluso un `404` o `500`, porque eso prueba que el servicio responde.
+- Las rutas `/api/start-up/**` están declaradas como **públicas** en `PublicRoutes`, por lo que la Lambda no necesita token JWT.
+- `ConnectionStatusRepository` guarda el último snapshot en memoria (`volatile`), no en una tabla.
+
+#### Configuración de la Lambda
+
+| Parámetro | Valor |
+|---|---|
+| Runtime | Java 21 |
+| Handler | `com.gateway.lambda.GatewayLambdaHandler::handleRequest` |
+| Variable de entorno | `GATEWAY_BASE_URL=http://<IP_EC2>:8888` (sin barra final) |
+| Memoria | 256 MB |
+| Timeout | 30 s (timeouts internos: 10 s de conexión y 20 s de petición) |
+
+Compilación del JAR a subir a AWS Lambda:
+
+```bash
+cd microservicios/ApiGateway/ApiGateWay/lambda-gateway-client
+mvn clean package
+# JAR correcto: target/lambda-gateway-client.jar
+# NO subir: target/original-lambda-gateway-client.jar
+```
+
+Prueba desde la consola de Lambda:
+
+```json
+{
+  "accion": "conexiones"
+}
+```
+
+También funciona por Function URL:
+
+```text
+https://<function-url>?accion=ultimo
+https://<function-url>/check-resume
+```
+
+Errores posibles: `500` si falta `GATEWAY_BASE_URL`, `400` si la acción no es válida y `502` si hay problema de red o timeout. Si el gateway responde aunque sea con `404`/`500`, la Lambda reenvía su `statusCode` y su `body` sin modificarlos.
+
+---
+
 ## ApiUsuarios
 
 > Microservicio de gestión de usuarios, regiones y comunas para una tienda de historietas.
@@ -177,6 +249,76 @@ Relaciones principales:
 - **Comunicación con otros microservicios vía RestClient:** Al registrar un nuevo usuario, se crea automáticamente un carrito y una lista de deseos asociados mediante peticiones HTTP al microservicio de compras (puerto 8081).
 
 - **CSRF deshabilitado:** Permite peticiones POST/PUT sin token CSRF.
+
+---
+
+### Auditoría con AWS SQS
+
+`ApiUsuarios` usa una cola **SQS** para desacoplar la generación de eventos de auditoría de su persistencia en RDS. Actualmente el evento emitido es `USUARIO_CREADO`, cuando `UsuarioServiceImpl` crea un usuario correctamente.
+
+#### Flujo de interacción
+
+```text
+POST /api/usuariosApi
+   │
+   ▼
+UsuarioServiceImpl → AuditoriaProducer
+   │  SendMessage: {"evento":"USUARIO_CREADO","referenciaId":"<id_usuario>"}
+   ▼
+Cola SQS (AWS_SQS_AUDITORIA_URL)
+   │
+   ▼
+AuditoriaConsumer (@Scheduled cada 5 s, long polling de 5 s)
+   │  ReceiveMessage (máx. 10) → guarda en RDS → DeleteMessage
+   ▼
+Tabla auditoria_eventos (RDS)
+```
+
+#### Componentes
+
+| Archivo | Función |
+|---|---|
+| `Auditoria/SqsConfig.java` | Crea el `SqsClient` con `DefaultCredentialsProvider` (cadena estándar de AWS / rol IAM de la EC2) y la región `aws.region`. |
+| `Auditoria/AuditoriaProducer.java` | Serializa el evento con Jackson y hace `sendMessage` a la cola configurada. |
+| `Auditoria/AuditoriaConsumer.java` | Consulta la cola cada 5 s, guarda cada mensaje como `AuditoriaEvento` y solo borra el mensaje de SQS **después** de guardar con éxito. |
+| `Model/AuditoriaEvento.java` | Entidad JPA mapeada a `auditoria_eventos`. |
+| `Repository/AuditoriaEventoRepository.java` | `JpaRepository` para persistir los eventos. |
+| `application-prod.properties` | Define `aws.sqs.auditoria-url` y `aws.region` solo cuando el perfil `prod` está activo. |
+| `init.sql` | Crea la tabla `auditoria_eventos` con `fecha_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP`. |
+
+#### Tabla `auditoria_eventos`
+
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | BIGINT AUTO_INCREMENT | Clave primaria. |
+| `evento` | VARCHAR(100) | Nombre del evento, por ejemplo `USUARIO_CREADO`. |
+| `referencia_id` | VARCHAR(100) | Identificador de la entidad relacionada (id del usuario). |
+| `fecha_registro` | TIMESTAMP | Fecha de registro generada por la base de datos. |
+
+#### Variables de entorno
+
+| Variable | Uso |
+|---|---|
+| `AWS_SQS_AUDITORIA_URL` | URL de la cola SQS de auditoría. |
+| `AWS_REGION` | Región usada por el `SqsClient` (por defecto `us-east-1`). |
+
+Ejemplo para producción:
+
+```bash
+cd microservicios/api_usuarios
+
+cp .env.example .env
+# Editar .env:
+# AWS_SQS_AUDITORIA_URL=https://sqs.<region>.amazonaws.com/<account>/<cola>
+# AWS_REGION=us-east-1
+
+docker compose -f docker-compose.prod.yml up --build -d
+docker compose -f docker-compose.prod.yml logs -f api-usuarios-prod
+```
+
+> `docker-compose.prod.yml` activa `SPRING_PROFILES_ACTIVE: prod`, que es lo que habilita `application-prod.properties` y, por lo tanto, la cola SQS. En local, sin esa variable, `queueUrl` queda vacío: el productor solo avisa por log y el consumidor no hace nada.
+
+> **Confiabilidad:** si falla el guardado en RDS, el mensaje **no** se elimina de SQS y vuelve a hacerse visible para un nuevo intento. Si falla la comunicación con SQS, el error se registra en logs pero no detiene la aplicación ni el scheduler. El envío de auditoría tampoco aborta la creación del usuario.
 
 ---
 

@@ -1,19 +1,20 @@
 [submodule "microservicios/api_usuarios"]
 	path = microservicios/api_usuarios
 	url = https://github.com/gabriel1-du/api_usuarios
+	branch = master
 [submodule "microservicios/api_compras"]
 	path = microservicios/api_compras
 	url = https://github.com/gabriel1-du/api_compras
+	branch = master
 [submodule "microservicios/api_inventario"]
 	path = microservicios/api_inventario
 	url = https://github.com/gabriel1-du/api_inventario
+	branch = main
 [submodule "microservicios/api_transportes"]
-    path = microservicios/api_transportes
-    url = https://github.com/gabriel1-du/api_transportes
-[submodule "microservicios/Api_Gateway"]
-	path = microservicios/Api_Gateway
-	url = https://github.com/gabriel1-du/api_gateway-Historietas-E-Commerce-
-[submodule "microservicios/api_gateway"]
-	path = microservicios/api_gateway
-	url = https://github.com/gabriel1-du/api_gateway-Historietas-E-Commerce-
+	path = microservicios/api_transportes
+	url = https://github.com/gabriel1-du/api_transportes
+	branch = master
+[submodule "microservicios/ApiGateway/ApiGateWay"]
+	path = microservicios/ApiGateway/ApiGateWay
+	url = https://github.com/gabriel1-du/api_gateway-Historietas-E-Commerce-.git
 	branch = master
