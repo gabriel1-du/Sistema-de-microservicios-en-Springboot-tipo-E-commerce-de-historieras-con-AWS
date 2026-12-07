@@ -6,12 +6,13 @@
 
 ## 📋 Índice
 
+- [Instrucciones de Acceso](#-instrucciones-de-acceso-a-las-apis)
 - [ApiGateway](#apigateway)
 - [ApiUsuarios](#apiusuarios)
 - [ApiInventario](#apiinventario)
 - [ApiCompras](#apicompras)
 - [ApiTransporte](#apitransporte)
-- [Instrucciones de Acceso](#instrucciones-de-acceso)
+- [Uso de AWS en los microservicios](#uso-de-aws-en-los-microservicios)
 
 ---
 
@@ -639,3 +640,103 @@ Tablas principales:
 - **PUT inteligente (putPedidoDTO):** Para marcar un pedido como entregado, el cliente envía únicamente `{ "entregado": 1 }`. El Mapper setea automáticamente `fecha_de_entrega` con `LocalDateTime.now()`.
 
 - **Autorizacion JWT centralizada:** La seguridad se maneja a través del API Gateway, donde se valida el token JWT y los permisos de administrador antes de redigir las peticiones al microservicio.
+
+---
+
+## Uso de AWS en los microservicios
+
+Los microservicios usan servicios de AWS en dos puntos concretos: **Amazon SQS** en `ApiUsuarios` para auditoría y **AWS Lambda** para consultar el estado de conexiones del `ApiGateway`. La configuración de conexiones se realiza mediante archivos `.env` y variables de entorno.
+
+### 1. Conexiones mediante `.env`
+
+Las credenciales y endpoints no se escriben en el código; se cargan desde variables de entorno.
+
+| Dónde se configura | Cómo se usa |
+|---|---|
+| `.env` / `.env.example` / `.env.prod.example` | Plantillas y valores reales por entorno (BD, puerto, URLs entre microservicios y parámetros AWS). |
+| `application.properties` | Lee valores con placeholders: `${DB_HOST}`, `${DB_PORT}`, `${DB_NAME}`, `${DB_USER}`, `${DB_PASSWORD}`, `${SERVER_PORT}`, etc. |
+| `docker-compose.prod.yml` | Inyecta el `.env` al contenedor con `env_file: - .env`. |
+| Perfil `prod` | En producción se activa `SPRING_PROFILES_ACTIVE=prod` para cargar propiedades específicas (por ejemplo, SQS). |
+
+**Ejemplo (`microservicios/api_usuarios/.env`):**
+
+```env
+# Base de datos (local o RDS en AWS)
+DB_HOST=mi-cluster.xxx.us-east-1.rds.amazonaws.com
+DB_PORT=3306
+DB_NAME=usuarios_db
+DB_USER=admin
+DB_PASSWORD=********
+SERVER_PORT=8080
+
+# AWS
+AWS_REGION=us-east-1
+AWS_SQS_AUDITORIA_URL=https://sqs.us-east-1.amazonaws.com/<account-id>/<nombre-cola>
+```
+
+> En local se pueden usar valores locales (`localhost`, MySQL del `docker-compose.yml`). En producción, el mismo código apunta a RDS/SQS cambiando solo el `.env`.
+
+**Credenciales AWS:** no hay llaves hardcodeadas. El SDK usa `DefaultCredentialsProvider` (cadena estándar: variables de entorno, configuración del sistema y rol IAM de la instancia EC2, como `LabInstanceProfile`).
+
+### 2. Amazon SQS en ApiUsuarios (registro de auditoría)
+
+`ApiUsuarios` usa una cola SQS para guardar auditoría de forma asíncrona al crear usuarios.
+
+**Flujo:**
+
+```text
+POST /api/usuariosApi
+  -> UsuarioServiceImpl crea el usuario
+  -> AuditoriaProducer envía mensaje JSON a SQS (USUARIO_CREADO + id)
+  -> Cola SQS (AWS_SQS_AUDITORIA_URL)
+  -> AuditoriaConsumer lee mensajes cada 5 s
+  -> Guarda en tabla auditoria_eventos (RDS)
+  -> Elimina el mensaje de SQS solo si el guardado fue exitoso
+```
+
+**Detalles de implementación:**
+
+- **Producer (`Auditoria/SqsConfig.java` + `AuditoriaProducer.java`):** crea el cliente SQS con la región (`AWS_REGION`) y publica mensajes como `{"evento":"USUARIO_CREADO","referenciaId":"..."}`.
+- **Consumer (`AuditoriaConsumer.java`):** usa `@Scheduled(fixedDelay = 5000)`, recibe hasta 10 mensajes con long polling (`waitTimeSeconds=5`) y los persiste en `auditoria_eventos`.
+- **Confiabilidad:** si falla el guardado en BD, el mensaje no se borra y SQS lo vuelve a entregar. Si falla SQS, se registra el error sin detener la aplicación.
+- **Activación:** solo funciona con cola configurada en perfil `prod` (`application-prod.properties` define `aws.sqs.auditoria-url` y `aws.region`).
+
+### 3. AWS Lambda para consultar conexiones del ApiGateway
+
+El gateway incluye una Lambda liviana (`microservicios/ApiGateway/ApiGateWay/lambda-gateway-client`) que consulta por HTTP el estado de conexión del gateway desplegado en EC2. Esto permite verificar desde AWS si el gateway puede comunicarse con los microservicios (incluyendo **ApiUsuarios**).
+
+**Flujo:**
+
+```text
+AWS Lambda (GatewayLambdaHandler)
+  -> GET ${GATEWAY_BASE_URL}/api/start-up/conexiones
+  -> ApiGateway (ConnectionStatusController / ConnectionStatusService)
+  -> Verifica conectividad con Usuarios, Inventario, Compras y Transporte
+  -> Responde JSON con el estado de cada microservicio
+```
+
+**Configuración en Lambda:**
+
+| Configuración | Valor |
+|---|---|
+| Runtime | Java 21 |
+| Handler | `com.gateway.lambda.GatewayLambdaHandler::handleRequest` |
+| Variable de entorno | `GATEWAY_BASE_URL=http://<IP_EC2>:8888` |
+
+**Acciones disponibles:** `conexiones` (por defecto), `ultimo` y `check-resume` (también alias `estado`, `last`, `resumen`).
+
+**Ejemplo de prueba:**
+
+```json
+{
+  "accion": "conexiones"
+}
+```
+
+**Compilación del paquete:**
+
+```bash
+cd microservicios/ApiGateway/ApiGateWay/lambda-gateway-client
+mvn clean package
+# Subir a AWS Lambda: target/lambda-gateway-client.jar
+```
